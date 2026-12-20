@@ -1,0 +1,600 @@
+From: spes-port
+Subject: [PATCH] spes: read-only FAT16/FAT32 firmware reader for modem_a
+
+TopazModem previously used hard-coded byte offsets and CRCs from topaz's
+HyperOS 2.0.208 NON-HLOS.bin. Add a dynamic read-only FAT16/FAT32 reader
+(8.3 + VFAT LFN, case-insensitive) so Wi-Fi and ADSP load firmware from
+any Redmi Note 11 (spes) modem_a partition. Falls back to the static topaz
+tables if FAT parsing fails or boot-arg spes_fat=0 is passed.
+---
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -209,42 +209,466 @@
+ };
+ 
+-static int
+-fw_find(const char *name)
+-{
+-	for (unsigned i = 0; i < sizeof(fw_files) / sizeof(fw_files[0]); i++) {
+-		if (strcmp(fw_files[i].name, name) == 0) {
+-			return (int)i;
+-		}
+-	}
+-	return -1;
+-}
+-
+-static int64_t
+-fw_size(const char *name)
+-{
+-	int i = fw_find(name);
+-	return i < 0 ? -1 : (int64_t)fw_files[i].size;
+-}
+-
+-/* Read the whole file name into dst (max bytes at most). Returns bytes read or -1. */
+-static int64_t
+-fw_read(const char *name, void *dst, uint64_t max)
+-{
+-	int i = fw_find(name), err;
+-
++/*
++ * spes: dynamic read-only FAT16/FAT32 reader for the stock modem_a partition.
++ * Avoids hard-coded topaz HyperOS byte offsets and CRCs so Wi-Fi and ADSP load
++ * firmware directly from any Redmi Note 11 (spes) modem_a build. Falls back to
++ * the static topaz tables if parsing fails or boot-arg spes_fat=0 is set.
++ */
++#define SPES_FAT_MAX_FILES  2048u
++#define SPES_FAT_MAX_DIRS   256u
++#define SPES_FAT_MAX_DEPTH  8u
++#define SPES_FAT_MAX_TBL    (8u * 1024u * 1024u)
++
++struct spes_fat_entry {
++	char path[96];
++	uint32_t size;
++	uint32_t cluster;
++};
++
++struct spes_fat_job {
++	uint32_t cluster;
++	uint32_t fixed_off;
++	uint32_t fixed_len;
++	uint8_t depth;
++	char prefix[64];
++};
++
++static bool spes_fat_ok;
++static bool spes_fat_is32;
++static uint32_t spes_fat_bps, spes_fat_bpc, spes_fat_clusters, spes_fat_count;
++static uint64_t spes_fat_data_off;
++static uint8_t *spes_fat_tbl;
++static uint32_t spes_fat_tbl_len;
++static struct spes_fat_entry *spes_fat_files;
++
++static uint16_t
++fat_u16(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static uint32_t
++fat_u32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static char
++fat_lc(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
++}
++
++static bool
++fat_eq_path(const char *a, const char *b)
++{
++	while (*a == '/' || (*a == '.' && a[1] == '/')) {
++		a += (*a == '/') ? 1 : 2;
++	}
++	while (*b == '/' || (*b == '.' && b[1] == '/')) {
++		b += (*b == '/') ? 1 : 2;
++	}
++	while (*a && *b) {
++		char ca = (*a == '\\') ? '/' : fat_lc(*a);
++		char cb = (*b == '\\') ? '/' : fat_lc(*b);
++		if (ca != cb) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return *a == 0 && *b == 0;
++}
++
++static uint32_t
++fat_next_cluster(uint32_t c)
++{
++	if (c < 2u || c >= spes_fat_clusters + 2u) {
++		return 0;
++	}
++	if (spes_fat_is32) {
++		if ((uint64_t)c * 4u + 4u > spes_fat_tbl_len) {
++			return 0;
++		}
++		uint32_t v = fat_u32(spes_fat_tbl + c * 4u) & 0x0FFFFFFFu;
++		return (v >= 0x0FFFFFF8u || v < 2u) ? 0 : v;
++	}
++	if ((uint64_t)c * 2u + 2u > spes_fat_tbl_len) {
++		return 0;
++	}
++	uint32_t v = fat_u16(spes_fat_tbl + c * 2u);
++	return (v >= 0xFFF8u || v < 2u) ? 0 : v;
++}
++
++static uint64_t
++fat_cluster_off(uint32_t c)
++{
++	return spes_fat_data_off + (uint64_t)(c - 2u) * spes_fat_bpc;
++}
++
++static uint8_t
++fat_sfn_csum(const uint8_t *sfn)
++{
++	uint8_t sum = 0;
++	for (unsigned i = 0; i < 11u; i++) {
++		sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + sfn[i]);
++	}
++	return sum;
++}
++
++static void
++fat_short_name(const uint8_t *e, char *out, size_t max)
++{
++	size_t n = 0;
++	int base_end = 8;
++	while (base_end > 0 && e[base_end - 1] == ' ') {
++		base_end--;
++	}
++	for (int i = 0; i < base_end && n + 1 < max; i++) {
++		out[n++] = fat_lc((char)e[i]);
++	}
++	int ext_end = 11;
++	while (ext_end > 8 && e[ext_end - 1] == ' ') {
++		ext_end--;
++	}
++	if (ext_end > 8 && n + 2 < max) {
++		out[n++] = '.';
++		for (int i = 8; i < ext_end && n + 1 < max; i++) {
++			out[n++] = fat_lc((char)e[i]);
++		}
++	}
++	out[n] = 0;
++}
++
++static void
++fat_lfn_put(const uint8_t *e, char *lfn, size_t max)
++{
++	static const uint8_t offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++	unsigned ord = e[0] & 0x1Fu;
++	if (ord == 0u || ord > 20u) {
++		return;
++	}
++	size_t base = (size_t)(ord - 1u) * 13u;
++	for (unsigned k = 0; k < 13u; k++) {
++		uint16_t ch = fat_u16(e + offs[k]);
++		if (base + k + 1u >= max) {
++			break;
++		}
++		if (ch == 0x0000u || ch == 0xFFFFu) {
++			lfn[base + k] = 0;
++			break;
++		}
++		lfn[base + k] = (ch < 128u) ? fat_lc((char)ch) : '_';
++	}
++}
++
++static bool
++fat_dir_seen(uint32_t *visited, uint32_t *nvis, uint32_t c)
++{
++	for (uint32_t i = 0; i < *nvis; i++) {
++		if (visited[i] == c) {
++			return true;
++		}
++	}
++	if (*nvis < SPES_FAT_MAX_DIRS) {
++		visited[(*nvis)++] = c;
++	}
++	return false;
++}
++
++static bool
++spes_fat_init(void)
++{
++	uint32_t enable = 1;
++	(void)PE_parse_boot_argn("spes_fat", &enable, sizeof(enable));
++	if (!enable) {
++		LOG("spes-fat: disabled by spes_fat=0");
++		return false;
++	}
++	if (spes_fat_ok) {
++		return true;
++	}
++	uint8_t bpb[512];
++	if (sweet_ufs_read_part(fw_part, 0, bpb, sizeof(bpb)) != 0 || bpb[510] != 0x55 || bpb[511] != 0xAA) {
++		LOG("spes-fat: no valid FAT boot sector on %s", fw_part);
++		return false;
++	}
++	uint32_t bps = fat_u16(bpb + 11);
++	uint32_t spc = bpb[13];
++	uint32_t rsvd = fat_u16(bpb + 14);
++	uint32_t nfats = bpb[16];
++	uint32_t root_ents = fat_u16(bpb + 17);
++	uint32_t tot16 = fat_u16(bpb + 19);
++	uint32_t fsz16 = fat_u16(bpb + 22);
++	uint32_t tot32 = fat_u32(bpb + 32);
++	uint32_t fsz32 = fat_u32(bpb + 36);
++	uint32_t root_clus = fat_u32(bpb + 44);
++	if ((bps != 512u && bps != 1024u && bps != 2048u && bps != 4096u) ||
++	    spc == 0u || spc > 128u || (spc & (spc - 1u)) != 0u ||
++	    nfats == 0u || nfats > 4u || rsvd == 0u) {
++		LOG("spes-fat: unsupported BPB (bps=%u spc=%u nfats=%u)", bps, spc, nfats);
++		return false;
++	}
++	uint32_t tot_sec = tot16 ? tot16 : tot32;
++	uint32_t fat_sz = fsz16 ? fsz16 : fsz32;
++	uint32_t root_dir_sec = ((root_ents * 32u) + (bps - 1u)) / bps;
++	uint32_t data_sec_start = rsvd + nfats * fat_sz + root_dir_sec;
++	if (fat_sz == 0u || tot_sec <= data_sec_start) {
++		LOG("spes-fat: bad geometry (tot=%u data=%u fat=%u)", tot_sec, data_sec_start, fat_sz);
++		return false;
++	}
++	uint32_t nclus = (tot_sec - data_sec_start) / spc;
++	if (nclus < 4085u) {
++		LOG("spes-fat: FAT12 unsupported (%u clusters)", nclus);
++		return false;
++	}
++	uint64_t tbl_bytes = (uint64_t)fat_sz * bps;
++	if (tbl_bytes > SPES_FAT_MAX_TBL) {
++		LOG("spes-fat: FAT too large (%llu bytes)", tbl_bytes);
++		return false;
++	}
++	spes_fat_is32 = (nclus >= 65525u);
++	spes_fat_bps = bps;
++	spes_fat_bpc = bps * spc;
++	spes_fat_clusters = nclus;
++	spes_fat_data_off = (uint64_t)data_sec_start * bps;
++	spes_fat_tbl_len = (uint32_t)tbl_bytes;
++	spes_fat_tbl = (uint8_t *)IOMalloc(spes_fat_tbl_len);
++	spes_fat_files = (struct spes_fat_entry *)IOMalloc(sizeof(struct spes_fat_entry) * SPES_FAT_MAX_FILES);
++	struct spes_fat_job *stack = (struct spes_fat_job *)IOMalloc(sizeof(struct spes_fat_job) * 64u);
++	uint32_t *visited = (uint32_t *)IOMalloc(sizeof(uint32_t) * SPES_FAT_MAX_DIRS);
++	uint8_t *buf = (uint8_t *)IOMalloc(spes_fat_bpc);
++	uint32_t nvis = 0, sp = 0;
++	if (!spes_fat_tbl || !spes_fat_files || !stack || !visited || !buf) {
++		goto fail;
++	}
++	if (sweet_ufs_read_part(fw_part, (uint64_t)rsvd * bps, spes_fat_tbl, spes_fat_tbl_len) != 0) {
++		LOG("spes-fat: failed reading FAT table");
++		goto fail;
++	}
++	spes_fat_count = 0;
++	bzero(&stack[0], sizeof(stack[0]));
++	if (spes_fat_is32) {
++		stack[0].cluster = root_clus;
++		(void)fat_dir_seen(visited, &nvis, root_clus);
++	} else {
++		stack[0].fixed_off = (rsvd + nfats * fat_sz) * bps;
++		stack[0].fixed_len = root_dir_sec * bps;
++	}
++	sp = 1;
++	while (sp > 0) {
++		struct spes_fat_job job = stack[--sp];
++		char lfn[264];
++		uint8_t lfn_csum = 0;
++		bool lfn_valid = false;
++		bzero(lfn, sizeof(lfn));
++		uint32_t cur_clus = job.cluster, pos = 0, steps = 0;
++		bool end_dir = false;
++		while (!end_dir) {
++			uint64_t read_off;
++			uint32_t chunk;
++			if (job.fixed_len) {
++				if (pos >= job.fixed_len) {
++					break;
++				}
++				chunk = MIN(spes_fat_bpc, job.fixed_len - pos);
++				read_off = (uint64_t)job.fixed_off + pos;
++				pos += chunk;
++			} else {
++				if (cur_clus < 2u || ++steps > nclus + 2u) {
++					break;
++				}
++				chunk = spes_fat_bpc;
++				read_off = fat_cluster_off(cur_clus);
++				cur_clus = fat_next_cluster(cur_clus);
++			}
++			if (sweet_ufs_read_part(fw_part, read_off, buf, chunk) != 0) {
++				break;
++			}
++			for (uint32_t off = 0; off + 32u <= chunk; off += 32u) {
++				const uint8_t *e = buf + off;
++				if (e[0] == 0x00) {
++					end_dir = true;
++					break;
++				}
++				if (e[0] == 0xE5) {
++					lfn_valid = false;
++					continue;
++				}
++				if (e[11] == 0x0F) {
++					if (e[0] & 0x40u) {
++						bzero(lfn, sizeof(lfn));
++						lfn_csum = e[13];
++						lfn_valid = true;
++					} else if (!lfn_valid || e[13] != lfn_csum) {
++						lfn_valid = false;
++						continue;
++					}
++					fat_lfn_put(e, lfn, sizeof(lfn));
++					continue;
++				}
++				if (e[11] & 0x08u) {
++					lfn_valid = false;
++					continue;
++				}
++				char name[96];
++				if (lfn_valid && lfn[0] != 0 && fat_sfn_csum(e) == lfn_csum) {
++					strlcpy(name, lfn, sizeof(name));
++				} else {
++					fat_short_name(e, name, sizeof(name));
++				}
++				lfn_valid = false;
++				if (name[0] == 0 || (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)))) {
++					continue;
++				}
++				char full[96];
++				int plen = job.prefix[0] ? snprintf(full, sizeof(full), "%s/%s", job.prefix, name)
++				                         : snprintf(full, sizeof(full), "%s", name);
++				if (plen <= 0 || (size_t)plen >= sizeof(full)) {
++					continue;
++				}
++				uint32_t clus = (uint32_t)fat_u16(e + 26) | (spes_fat_is32 ? ((uint32_t)fat_u16(e + 20) << 16) : 0u);
++				if (e[11] & 0x10u) {
++					if (clus >= 2u && job.depth < SPES_FAT_MAX_DEPTH && sp < 64u && !fat_dir_seen(visited, &nvis, clus)) {
++						bzero(&stack[sp], sizeof(stack[sp]));
++						stack[sp].cluster = clus;
++						stack[sp].depth = (uint8_t)(job.depth + 1u);
++						strlcpy(stack[sp].prefix, full, sizeof(stack[sp].prefix));
++						sp++;
++					}
++				} else if (spes_fat_count < SPES_FAT_MAX_FILES) {
++					struct spes_fat_entry *fe = &spes_fat_files[spes_fat_count++];
++					strlcpy(fe->path, full, sizeof(fe->path));
++					fe->size = fat_u32(e + 28);
++					fe->cluster = clus;
++				}
++			}
++		}
++	}
++	IOFree(buf, spes_fat_bpc);
++	IOFree(visited, sizeof(uint32_t) * SPES_FAT_MAX_DIRS);
++	IOFree(stack, sizeof(struct spes_fat_job) * 64u);
++	if (spes_fat_count == 0u) {
++		LOG("spes-fat: no files found on %s", fw_part);
++		goto fail_tbl;
++	}
++	spes_fat_ok = true;
++	LOG("spes-fat: %s mounted on %s (%u files, cluster %u B)", spes_fat_is32 ? "FAT32" : "FAT16", fw_part, spes_fat_count, spes_fat_bpc);
++	return true;
++fail:
++	if (buf) IOFree(buf, spes_fat_bpc);
++	if (visited) IOFree(visited, sizeof(uint32_t) * SPES_FAT_MAX_DIRS);
++	if (stack) IOFree(stack, sizeof(struct spes_fat_job) * 64u);
++fail_tbl:
++	if (spes_fat_files) { IOFree(spes_fat_files, sizeof(struct spes_fat_entry) * SPES_FAT_MAX_FILES); spes_fat_files = NULL; }
++	if (spes_fat_tbl) { IOFree(spes_fat_tbl, spes_fat_tbl_len); spes_fat_tbl = NULL; }
++	return false;
++}
++
++static int
++spes_fat_find(const char *path)
++{
++	for (uint32_t i = 0; i < spes_fat_count; i++) {
++		if (fat_eq_path(spes_fat_files[i].path, path)) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static uint32_t
++spes_fat_size(int i)
++{
++	return (i >= 0 && (uint32_t)i < spes_fat_count) ? spes_fat_files[i].size : 0u;
++}
++
++static bool
++spes_fat_read(int i, uint64_t off, void *dst, uint64_t n)
++{
++	if (i < 0 || (uint32_t)i >= spes_fat_count || off > spes_fat_files[i].size || n > spes_fat_files[i].size - off) {
++		return false;
++	}
++	if (n == 0) {
++		return true;
++	}
++	uint32_t c = spes_fat_files[i].cluster;
++	uint64_t skip = off / spes_fat_bpc;
++	uint32_t in = (uint32_t)(off % spes_fat_bpc);
++	for (uint64_t s = 0; s < skip && c >= 2u; s++) {
++		c = fat_next_cluster(c);
++	}
++	uint64_t done = 0, steps = 0;
++	while (done < n && c >= 2u && ++steps <= spes_fat_clusters + 2u) {
++		uint64_t take = MIN((uint64_t)(spes_fat_bpc - in), n - done);
++		if (sweet_ufs_read_part(fw_part, fat_cluster_off(c) + in, (uint8_t *)dst + done, take) != 0) {
++			return false;
++		}
++		done += take;
++		in = 0;
++		if (done < n) {
++			c = fat_next_cluster(c);
++		}
++	}
++	return done == n;
++}
++
++static int
++fw_find(const char *name)
++{
++	if (spes_fat_ok) {
++		char path[96];
++		snprintf(path, sizeof(path), "image/%s", name);
++		return spes_fat_find(path);
++	}
++	for (unsigned i = 0; i < sizeof(fw_files) / sizeof(fw_files[0]); i++) {
++		if (strcmp(fw_files[i].name, name) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static int64_t
++fw_size(const char *name)
++{
++	int i = fw_find(name);
++	if (i < 0) {
++		return -1;
++	}
++	return spes_fat_ok ? (int64_t)spes_fat_size(i) : (int64_t)fw_files[i].size;
++}
++
++/* Read the whole file name into dst (max bytes at most). Returns bytes read or -1. */
++static int64_t
++fw_read(const char *name, void *dst, uint64_t max)
++{
++	int i = fw_find(name), err;
++
++	if (spes_fat_ok) {
++		uint32_t sz = spes_fat_size(i);
++		if (i < 0 || sz > max) {
++			LOG("%s: not found or too big (%lld)", name, fw_size(name));
++			return -1;
++		}
++		if (!spes_fat_read(i, 0, dst, sz)) {
++			LOG("%s: FAT read from %s failed", name, fw_part);
++			return -1;
++		}
++		return sz;
++	}
+ 	if (i < 0 || fw_files[i].size > max) {
+ 		LOG("%s: not in the table or too big (%lld)", name, fw_size(name));
+ 		return -1;
+ 	}
+ 	err = sweet_ufs_read_part(fw_part, fw_files[i].off, dst, fw_files[i].size);
+ 	if (err != 0) {
+ 		LOG("%s: read from %s failed: %d", name, fw_part, err);
+ 		return -1;
+ 	}
+ 	uint32_t crc = crc32(0, dst, fw_files[i].size);
+ 	if (crc != fw_files[i].crc) {
+ 		/* TrustZone checks the signature anyway: say so and go on */
+ 		LOG("%s: crc32 %08x, expected %08x: %s is not the image this was made for", name, crc, fw_files[i].crc, fw_part);
+ 	}
+ 	return fw_files[i].size;
+ }
+@@ -2360,29 +2784,35 @@
+ static int
+ fw_all_find(const char *path)
+ {
+-	for (unsigned i = 0; i < sizeof(fw_all) / sizeof(fw_all[0]); i++) {
+-		if (strcmp(fw_all[i].path, path) == 0) {
+-			return (int)i;
+-		}
+-	}
+-	return -1;
+-}
+-
+-/* read n bytes at off of file i from modem_a (extent by extent) */
+-static bool
+-fw_all_read(int i, uint64_t off, void *dst, uint64_t n)
+-{
++	if (spes_fat_ok) {
++		return spes_fat_find(path);
++	}
++	for (unsigned i = 0; i < sizeof(fw_all) / sizeof(fw_all[0]); i++) {
++		if (strcmp(fw_all[i].path, path) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++/* read n bytes at off of file i from modem_a (FAT on spes, extent table fallback) */
++static bool
++fw_all_read(int i, uint64_t off, void *dst, uint64_t n)
++{
++	if (spes_fat_ok) {
++		return spes_fat_read(i, off, dst, n);
++	}
+ 	uint64_t base = 0, done = 0;
+ 	for (unsigned k = 0; k < fw_all[i].next && done < n; k++) {
+ 		uint32_t eo = fw_ext[fw_all[i].ext + k].off, el = fw_ext[fw_all[i].ext + k].len;
+ 		if (off + done < base + el) {
+ 			uint64_t in = off + done - base, take = MIN((uint64_t)el - in, n - done);
+ 			if (sweet_ufs_read_part(fw_part, eo + in, (uint8_t *)dst + done, take) != 0) {
+ 				return false;
+ 			}
+ 			done += take;
+ 		}
+ 		base += el;
+ 	}
+ 	return done == n;
+ }
+@@ -2782,3 +3212,3 @@
+ 		}
+-		s->size = fw_all[s->fi].size;
++		s->size = spes_fat_ok ? spes_fat_size(s->fi) : fw_all[s->fi].size;
+ 		LOG("t=%u ms: tftp RRQ %s seek %u rsize %u blk %u w %u (%llu B)", g_ms, path, s->seek, s->rsize, s->blk, s->wsize, s->size);
+@@ -3209,3 +3639,3 @@
+ 	}
+-	w_bdf_len = fw_all[w_bdf_fi].size;
++	w_bdf_len = spes_fat_ok ? spes_fat_size(w_bdf_fi) : fw_all[w_bdf_fi].size;
+ 	w_bdf_off = 0;
+@@ -6279,6 +6709,9 @@
+ 	for (int i = 0; i < 120 && err == EAGAIN; i++) {
+-		err = sweet_ufs_read_part(fw_part, fw_files[0].off, probe, sizeof(probe));
+-		if (err == EAGAIN) {
+-			IOSleep(500);
+-		}
++		err = sweet_ufs_read_part(fw_part, 0, probe, sizeof(probe));
++		if (err == EAGAIN) {
++			IOSleep(500);
++		}
++	}
++	if (err == 0) {
++		(void)spes_fat_init();
+ 	}
+@@ -6343,13 +6776,17 @@
+ extern "C" int64_t
+ topaz_part_fw_size(const char *path)
+ {
+ 	int i = fw_all_find(path);
+-	return i < 0 ? -1 : (int64_t)fw_all[i].size;
+-}
+-
+-extern "C" bool
+-topaz_part_fw_read(const char *path, uint64_t off, void *dst, uint64_t n)
+-{
+-	int i = fw_all_find(path);
+-	return i >= 0 && off + n <= fw_all[i].size && fw_all_read(i, off, dst, n);
++	if (i < 0) {
++		return -1;
++	}
++	return spes_fat_ok ? (int64_t)spes_fat_size(i) : (int64_t)fw_all[i].size;
++}
++
++extern "C" bool
++topaz_part_fw_read(const char *path, uint64_t off, void *dst, uint64_t n)
++{
++	int i = fw_all_find(path);
++	uint32_t sz = (i >= 0) ? (spes_fat_ok ? spes_fat_size(i) : fw_all[i].size) : 0u;
++	return i >= 0 && off + n <= sz && fw_all_read(i, off, dst, n);
+ }

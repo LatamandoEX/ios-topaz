@@ -1,0 +1,18 @@
+From: spes-port
+Subject: [PATCH] spes: Adreno 610 zap region is 0x56615000 (khaje.dtsi)
+
+On Redmi Note 11 (spes), pil_adsp_region (0x53800000) is 0x2e00000 bytes
+instead of topaz's 0x2300000, placing pil_gpu_mem at 0x56615000 (+0xb00000)
+in arch/arm64/boot/dts/vendor/qcom/khaje.dtsi.
+---
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -64,7 +64,7 @@
+ #define SMMU_BASE       0x059A0000ull
+ #define SMMU_SIZE       0x10000
+ #define SMMU_CB0        0x8000
+-#define ZAP_REGION      0x55B15000ull
++#define ZAP_REGION      0x56615000ull   /* spes khaje.dtsi pil_gpu_mem */
+ #define ZAP_REGION_SIZE 0x2000
+ #define GPU_PAS_ID      13
+ 

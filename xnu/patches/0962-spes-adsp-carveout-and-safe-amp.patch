@@ -1,0 +1,44 @@
+From: spes-port
+Subject: [PATCH] spes: ADSP carveout is 0x02e00000; gate sia8159 amp writes behind topaz_amp=1
+
+On Redmi Note 11 (spes), khaje.dtsi defines pil_adsp_region at 0x53800000
+with size 0x02e00000 (topaz uses 0x02300000). Additionally, spes uses dual
+awinic,aw87xxx_pa speaker amplifiers at I2C 0x5b (GPIO 35) and 0x58
+(GPIO 106) rather than topaz's sia8159 at 0x2b, so skip 0x2b writes unless
+topaz_amp=1 is explicitly set in boot-args.
+---
+--- a/iokit/Kernel/arm/TopazAudio.cpp
++++ b/iokit/Kernel/arm/TopazAudio.cpp
+@@ -37,7 +37,7 @@ extern "C" bool     topaz_part_fw_read(const char *path, uint64_t off, void *dst
+ #define ADSP_PID            2                   /* SMEM host / SMP2P / GLINK remote pid */
+ #define ADSP_PAS_ID         1
+ #define ADSP_CARVE_PA       0x53800000u         /* DT pil_adsp_region */
+-#define ADSP_CARVE_SIZE     0x02300000u
++#define ADSP_CARVE_SIZE     0x02e00000u         /* spes khaje.dtsi */
+ #define ITEM_SMP2P_OUT      429                 /* apps -> adsp (DT qcom,smem = <443 429>: in, out) */
+ #define ITEM_SMP2P_IN       443                 /* adsp -> apps */
+ #define ITEM_ADSP_CRASH     423
+@@ -1315,7 +1315,7 @@
+ #define VA_SWR              0x0A740000u
+ #define LPI_TLMM            0x0A7C0000u
+ #define TLMM_GPIO92_PA      0x0055C000ull       /* WCD937x reset, TLMM WEST */
+-#define AMP_I2C             0x2b                /* sia8159 on QUP0 SE1 */
++#define AMP_I2C             0x2b                /* topaz sia8159 (spes uses aw87xxx at 0x5b/0x58) */
+ 
+ static volatile uint8_t *lpass, *gpio92;
+ static uint32_t swr_id;
+@@ -1500,8 +1500,14 @@
+ static void
+ amp_on(bool on)
+ {
++	uint32_t enable_sia = 0;
++	(void)PE_parse_boot_argn("topaz_amp", &enable_sia, sizeof(enable_sia));
++	if (!enable_sia) {
++		LOG("t=%u.%03u amp %s: skipped (topaz_amp=0; spes uses aw87xxx at 0x5b/0x58)", T, on ? "on" : "off");
++		return;
++	}
+ 	static const uint8_t regs[][2] = { { 1, 0x7c }, { 2, 0x21 }, { 5, 0x01 }, { 3, 0x30 }, { 4, 0xc5 },
+ 		                           { 6, 0x48 }, { 7, 0x5d }, { 8, 0x8a }, { 9, 0x0e }, { 10, 0xa4 } };
+ 	int err = 0;
+ 
+ 	if (on && !amp_init) {

@@ -1,0 +1,53 @@
+From: spes-port
+Subject: [PATCH] spes: touch AVDD enable is GPIO 98 (TLMM SOUTH), not GPIO 36
+
+On Xiaomi Redmi Note 11 (spes, SM6225 khaje), khaje-idp.dtsi assigns
+focaltech,avdd-gpio to TLMM GPIO 98 (SOUTH tile at 0x00900000; confirmed
+by pinctrl-khaje.c and spes.dtsi GPIO 108 at 0x96c000). GPIO 36 on spes
+is the vibrator motor enable (vib,en-gpio), not the touch AVDD rail.
+---
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1,7 +1,7 @@
+ /*
+  * SWEET SE7 FIFO I2C / GT9896 Yellowstone / Focaltech 54:52 bring-up.
+- * topaz (SM6225): FocalTech FT5452 at 0x38 on QUP0 SE2, IRQ GPIO80, reset
+- * GPIO86, AVDD enable GPIO36 (no regulator), values from topaz-woa
++ * spes (SM6225): FocalTech at 0x38 on QUP0 SE2, IRQ GPIO80, reset
++ * GPIO86, AVDD enable GPIO98 (SOUTH tile; GPIO36 is vibrator on spes),
+  * TopazTouch. Call once after the scheduler is running; all work runs on one
+  * thread. Requires ABL-loaded GENI I2C firmware.
+  * No firmware/config upload or direct PMIC writes. Only IC data write:
+@@ -27,12 +27,12 @@ void sweet_touch_init(void);
+ #define TOUCH_SE_PA      0x04a88000u /* QUP0 SE2 */
+ #define TOUCH_GCC_PA     0x01400000u
+ #define TOUCH_WEST_PA    0x00500000u /* TLMM 0x400000 + WEST tile: GPIO 6/7/80/86 */
+-#define TOUCH_EAST_PA    0x00d00000u /* TLMM 0x400000 + EAST tile: GPIO 36 */
++#define TOUCH_SOUTH_PA   0x00900000u /* TLMM 0x400000 + SOUTH tile: GPIO 98 */
+ #define TOUCH_GCC_VOTE   0x7900cu    /* QUP0 wrapper + SE2 vote, bits 0x13c0 */
+ #define TOUCH_RCG       0x1f3a8u    /* QUP0 S2 CMD; CFG +4, CBCR -4 (gcc-khaje.c) */
+ #define TOUCH_PIN_RESET  86u
+ #define TOUCH_PIN_IRQ    80u
+-#define TOUCH_PIN_AVDD   36u
++#define TOUCH_PIN_AVDD   98u
+ #define TOUCH_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
+ #define TOUCH_GPIO_IO(n)  (TOUCH_GPIO_CFG(n) + 4u)
+ #define TOUCH_MAX        10u
+@@ -134,7 +134,7 @@ touch_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
+ 	return false;
+ }
+ 
+-/* topaz: GPIO 36 is on the EAST tile, the touch pins otherwise on WEST. */
++/* spes: GPIO 98 (AVDD) is on the SOUTH tile (mapped in st.east), rest on WEST. */
+ static vm_offset_t
+ touch_tile(unsigned pin)
+ {
+@@ -631,7 +631,7 @@ touch_thread(void *arg __unused, wait_result_t wr __unused)
+ 	printf("SWEET TOUCH: mapping GCC/TLMM/SE2\n");
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x80000);
+ 	st.west = ml_io_map(TOUCH_WEST_PA, 0x58000);
+-	st.east = ml_io_map(TOUCH_EAST_PA, 0x25000);
++	st.east = ml_io_map(TOUCH_SOUTH_PA, 0x65000);
+ 	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
+ 	if (!st.gcc || !st.west || !st.east || !st.se) {
+ 		printf("SWEET TOUCH: MMIO mapping failed\n");
