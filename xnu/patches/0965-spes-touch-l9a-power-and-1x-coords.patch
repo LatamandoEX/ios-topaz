@@ -1,0 +1,150 @@
+From: spes-port
+Subject: [PATCH] spes: enable PM6125 L9A 1.8V for touch, 1.0x coords, 100 kHz fallback
+
+On Redmi Note 11 (spes, ft3418_i2c), vcc_i2c-supply is pm6125_l9 (RPM ldoa 9,
+1.8 V, sole consumer is 1-0038). Map APCS_PA directly in TopazRpm.cpp so
+topaz_rpm_write() works standalone without modem=1/adsp=1. Follow ft3418 power
+sequencing with settle delays and post-config TLMM readback, retry 0x38 at
+100 kHz if 400 kHz NACKs, and drop topaz's 1.25x coordinate scaling since spes
+DT reports 0..1080 x 0..2400 natively.
+---
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -22,6 +22,7 @@
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern bool topaz_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ void sweet_touch_init(void);
+ 
+ #define TOUCH_SE_PA      0x04a88000u /* QUP0 SE2 */
+@@ -534,14 +535,10 @@
+ 		}
+ 		unsigned px = ((unsigned)(p[0] & 15u) << 8) | p[1];
+ 		unsigned py = ((unsigned)(p[2] & 15u) << 8) | p[3];
+-		/* topaz: raw 0..1349 x 0..2999 (1.25x the panel) + 2-bit fractions */
+-		if (px > 1349 || py > 2999) {
++		/* spes: DT focaltech,display-coords is 0..1080 x 0..2400 (1.0x panel). */
++		if (px > 1079 || py > 2399) {
+ 			return EIO;
+ 		}
+-		px = (px * 4u + (p[4] >> 6)) / 5u;
+-		py = (py * 4u + ((p[4] >> 4) & 3u)) / 5u;
+-		px = px > 1079 ? 1079 : px;
+-		py = py > 2399 ? 2399 : py;
+ 		mask |= 1u << id;
+ 		x[id] = (int)px;
+ 		y[id] = (int)py;
+@@ -650,15 +647,44 @@
+ 	    touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_RESET)),
+ 	    touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)),
+ 	    touch_rd(st.east, TOUCH_GPIO_IO(TOUCH_PIN_AVDD)));
+-	/* TopazTouch touch.c: IRQ input, AVDD on, I2C pins, then the reset pulse. */
++	/*
++	 * spes (ft3418_i2c): AVDD GPIO 98 high, vcc_i2c = PM6125 L9A (ldoa 9) 1.8 V
++	 * via RPM, settle, I2C pins, then reset high -> low (5 ms) -> high (250 ms).
++	 */
++	int enable_l9 = 1;
++	(void)PE_parse_boot_argn("sweettouch_l9", &enable_l9, sizeof(enable_l9));
+ 	touch_gpio(TOUCH_PIN_IRQ, 0, 3, 3, false, false);       /* CTL 0xc3 */
+ 	touch_gpio(TOUCH_PIN_AVDD, 0, 3, 3, true, true);        /* CTL 0x2c3, high */
++	if (enable_l9) {
++		bool l9_ok = true;
++		for (uint32_t set = 0; set <= 1; ++set) {       /* "ldoa" 9: "uv" 1.8 V, "swen" 1 */
++			l9_ok &= topaz_rpm_write(set, 0x616F646Cu, 9, 0x00007675u, 1800000);
++			l9_ok &= topaz_rpm_write(set, 0x616F646Cu, 9, 0x6E657773u, 1);
++		}
++		printf("SWEET TOUCH: RPM L9A 1.8V: %s\n", l9_ok ? "OK" : "FAILED");
++	} else {
++		printf("SWEET TOUCH: RPM L9A skipped (sweettouch_l9=0)\n");
++	}
++	touch_wait(10);
+ 	touch_gpio(6, 1, 0, 0, false, false);                   /* qup2 SDA, CTL 0x4 */
+ 	touch_gpio(7, 1, 0, 0, false, false);                   /* qup2 SCL */
++	touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, true);
++	touch_wait(10);
+ 	touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, false);      /* CTL 0x2c3, low */
+-	touch_wait(20);
++	touch_wait(5);
+ 	touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, true);
+ 	touch_wait(250);
++	printf("SWEET TOUCH: TLMM post rst=%#x/%#x irq=%#x/%#x avdd=%#x/%#x sda=%#x/%#x scl=%#x/%#x\n",
++	    touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_RESET)),
++	    touch_rd(st.west, TOUCH_GPIO_CFG(TOUCH_PIN_RESET)),
++	    touch_rd(st.west, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)),
++	    touch_rd(st.west, TOUCH_GPIO_CFG(TOUCH_PIN_IRQ)),
++	    touch_rd(st.east, TOUCH_GPIO_IO(TOUCH_PIN_AVDD)),
++	    touch_rd(st.east, TOUCH_GPIO_CFG(TOUCH_PIN_AVDD)),
++	    touch_rd(st.west, TOUCH_GPIO_IO(6)),
++	    touch_rd(st.west, TOUCH_GPIO_CFG(6)),
++	    touch_rd(st.west, TOUCH_GPIO_IO(7)),
++	    touch_rd(st.west, TOUCH_GPIO_CFG(7)));
+ 	st.stage = "probe";
+ 	uint8_t gid[32], legacy[32], fid1 = 0, fid2 = 0;
+ 	st.probing = true;
+@@ -668,6 +694,15 @@
+ 	(void)touch_probe_info(0x8240, legacy);
+ 	int fe1 = touch_read(0x38, 0xa3, false, &fid1, 1);
+ 	int fe2 = touch_read(0x38, 0x9f, false, &fid2, 1);
++	if ((fe1 || fe2) && !st.dead) {
++		/* spes DT has no clock-frequency on i2c@4a88000 (Linux defaults to 100 kHz). */
++		printf("SWEET TOUCH: 400 kHz probe failed (%d/%d); retrying 0x38 at 100 kHz\n", fe1, fe2);
++		touch_wr(st.se, SE_MCLK, (7u << 4) | 1u);
++		touch_wr(st.se, SE_SCL, (10u << 20) | (11u << 10) | 26u);
++		touch_wait(5);
++		fe1 = touch_read(0x38, 0xa3, false, &fid1, 1);
++		fe2 = touch_read(0x38, 0x9f, false, &fid2, 1);
++	}
+ 	printf("SWEET TOUCH: probe 0x38 err=%d/%d chip-id=%02x:%02x irq=%#x\n",
+ 	    fe1, fe2, fid1, fid2, st.irq_status);
+ 	{
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -18,8 +18,9 @@
+ #define LOG(fmt, ...)       IOLog("TopazRpm: " fmt "\n", ##__VA_ARGS__)
+ 
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-extern "C" void topaz_apcs_kick(unsigned bit);
+-
++
++#define APCS_PA             0x0F111000ull
++#define APCS_IPC            8
+ #define MSG_RAM_PA          0x045F0000ull
+ #define MSG_RAM_SIZE        0x7000u
+ #define TOC_SIZE            256u
+@@ -37,7 +38,7 @@
+ #define RPM_MSG_ID          0x2367736Du     /* "msg#" */
+ #define RPM_MSG_ERR         0x00727265u     /* "err" */
+ 
+-static volatile uint8_t *ram;
++static volatile uint8_t *ram, *rpm_apcs;
+ static uint32_t tx_off, tx_size, rx_off, rx_size;
+ static bool version_done, open_ack, remote_open, last_err, link_up, link_failed;
+ static uint32_t msg_id;
+@@ -46,6 +47,7 @@
+ 
+ static inline uint32_t rd(uint32_t o) { return *(volatile uint32_t *)(ram + o); }
+ static inline void wr(uint32_t o, uint32_t v) { __asm__ volatile ("dsb sy" ::: "memory"); *(volatile uint32_t *)(ram + o) = v; }
++static inline void rpm_kick(unsigned bit) { __asm__ volatile ("dsb sy" ::: "memory"); *(volatile uint32_t *)(rpm_apcs + APCS_IPC) = 1u << bit; __asm__ volatile ("dsb sy" ::: "memory"); }
+ 
+ /* len a multiple of 8 */
+ static bool
+@@ -66,7 +68,7 @@
+ 		}
+ 	}
+ 	wr(tx_off + 4, head);
+-	topaz_apcs_kick(RPM_IPC_BIT);
++	rpm_kick(RPM_IPC_BIT);
+ 	return true;
+ }
+ 
+@@ -229,7 +231,8 @@
+ 	uint32_t toc = MSG_RAM_SIZE - TOC_SIZE;
+ 
+ 	ram = (volatile uint8_t *)ml_io_map(MSG_RAM_PA, MSG_RAM_SIZE);
+-	if (ram == NULL || rd(toc) != TOC_MAGIC || rd(toc + 4) > (TOC_SIZE - 8) / 12) {
++	rpm_apcs = (volatile uint8_t *)ml_io_map(APCS_PA, 0x1000);
++	if (ram == NULL || rpm_apcs == NULL || rd(toc) != TOC_MAGIC || rd(toc + 4) > (TOC_SIZE - 8) / 12) {
+ 		LOG("message RAM: no TOC");
+ 		return false;
+ 	}
