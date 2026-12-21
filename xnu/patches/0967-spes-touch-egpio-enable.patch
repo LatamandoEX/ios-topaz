@@ -1,0 +1,22 @@
+From: spes-port
+Subject: [PATCH] spes: set egpio_enable (bit 12) when egpio_present (bit 11) is set
+
+On Redmi Note 11 (spes, SM6225 khaje), TLMM GPIO 98 (touch AVDD) reads back
+cfg=0xac3 / io=0x2 after writing OE=1, OUT=1: bit 11 (egpio_present) is set
+and bit 12 (egpio_enable) is 0, so the island domain still owns the pad and
+AVDD stays low, causing 0x38 NACK (err=6). Setting bit 12 (0x1ac3) hands
+control of GPIO 98 to APSS TLMM (pinctrl-msm.c).
+---
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -155,6 +155,10 @@
+ 	}
+ 	cfg &= ~0x3ffu;
+ 	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	if (cfg & (1u << 11)) {
++		/* spes GPIO 98 (AVDD): egpio_present=1 -> set egpio_enable for APSS TLMM. */
++		cfg |= (1u << 12);
++	}
+ 	touch_wr(tile, off, cfg);
+ }
+ 
