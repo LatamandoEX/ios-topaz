@@ -120,6 +120,7 @@ jobs:
         run: |
           grep -q 'TOUCH_PIN_AVDD   98u' dxb/xnu/bsd/dev/sweet_touch.c
           grep -q 'sweettouch_l9' dxb/xnu/bsd/dev/sweet_touch.c
+          grep -q '1u << 12' dxb/xnu/bsd/dev/sweet_touch.c
           grep -q 'rpm_apcs' dxb/xnu/iokit/Kernel/arm/TopazRpm.cpp
           grep -q '0x1d45' dxb/xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x8f8a' dxb/xnu/iokit/Kernel/arm/SweetBattery.cpp
@@ -127,7 +128,7 @@ jobs:
           grep -q '0x02e00000u' dxb/xnu/iokit/Kernel/arm/TopazAudio.cpp
           grep -q 'spes_fat_init' dxb/xnu/iokit/Kernel/arm/TopazModem.cpp
           grep -q 'kernelContent' dxb/xnu/iokit/IOKit/IORPC.h
-          echo "All spes patches (0960-0966) verified in patched source tree."
+          echo "All spes patches (0960-0967) verified in patched source tree."
 
       - name: Package build tree for local compiles
         if: always()
